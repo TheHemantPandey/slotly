@@ -36,6 +36,41 @@ export function getGeminiModelName(): string {
   return configured;
 }
 
+const FLASH_FALLBACK_MODELS = [
+  "gemini-flash-latest",
+  "gemini-3.8-flash",
+  "gemini-2.5-flash",
+] as const;
+
+// Remember a working fallback model in-memory so subsequent requests don't waste an extra 404 call.
+let cachedFallbackModel: { primary: string; resolved: string } | null = null;
+
+function isModelNotFoundError(errorMsg: string): boolean {
+  const lower = errorMsg.toLowerCase();
+  return (
+    errorMsg.includes("404") ||
+    errorMsg.includes("NOT_FOUND") ||
+    lower.includes("is not found") ||
+    lower.includes("no longer available") ||
+    lower.includes("deprecated") ||
+    lower.includes("not supported for")
+  );
+}
+
+/**
+ * Returns the ordered list of Flash models to try: primary first (or cached fallback),
+ * followed by current Flash aliases only if the primary model is unavailable/404.
+ */
+export function getGeminiCandidateModels(): string[] {
+  const primary = getGeminiModelName();
+  const preferred =
+    cachedFallbackModel && cachedFallbackModel.primary === primary
+      ? cachedFallbackModel.resolved
+      : primary;
+
+  return Array.from(new Set([preferred, primary, ...FLASH_FALLBACK_MODELS]));
+}
+
 /**
  * Build dynamic system instructions injecting current date/time in Asia/Kolkata timezone.
  * This guarantees the model grounds relative dates (e.g. "tomorrow", "next Tuesday")
@@ -611,7 +646,8 @@ export async function runGeminiAssistant(
     };
   }
 
-  const modelName = getGeminiModelName();
+  const primaryModel = getGeminiModelName();
+  const candidateModels = getGeminiCandidateModels();
   const client = new GoogleGenAI({ apiKey });
 
   // Format conversational context
@@ -623,107 +659,130 @@ export async function runGeminiAssistant(
     inputPrompt = `Prior conversation context:\n${historyText}\n\nCurrent client inquiry:\n${options.message}`;
   }
 
-  const state: {
-    capturedProposal?: BookingProposal;
-    capturedBooking?: ConfirmedBookingResult;
-    capturedAction?: { label: string; href: string };
-  } = {};
+  let lastTriedModel = candidateModels[0];
 
   try {
     const systemInstruction = buildSystemInstruction();
 
-    let interaction = await client.interactions.create({
-      model: modelName,
-      input: inputPrompt,
-      system_instruction: systemInstruction,
-      tools: GEMINI_INTERACTION_TOOLS,
-    });
+    for (let i = 0; i < candidateModels.length; i++) {
+      const modelName = candidateModels[i];
+      lastTriedModel = modelName;
 
-    let turns = 0;
-    while (interaction.status === "requires_action" && turns < 5) {
-      turns++;
-      const functionCalls: Array<{
-        id: string;
-        name: string;
-        arguments: Record<string, unknown>;
-      }> = [];
+      const state: {
+        capturedProposal?: BookingProposal;
+        capturedBooking?: ConfirmedBookingResult;
+        capturedAction?: { label: string; href: string };
+      } = {};
 
-      for (const step of interaction.steps || []) {
-        const candidate = step as Record<string, unknown>;
-        if (
-          candidate.type === "function_call" &&
-          typeof candidate.name === "string" &&
-          typeof candidate.id === "string"
-        ) {
-          functionCalls.push({
-            id: candidate.id,
-            name: candidate.name,
-            arguments: (candidate.arguments as Record<string, unknown>) || {},
+      try {
+        let interaction = await client.interactions.create({
+          model: modelName,
+          input: inputPrompt,
+          system_instruction: systemInstruction,
+          tools: GEMINI_INTERACTION_TOOLS,
+        });
+
+        let turns = 0;
+        while (interaction.status === "requires_action" && turns < 5) {
+          turns++;
+          const functionCalls: Array<{
+            id: string;
+            name: string;
+            arguments: Record<string, unknown>;
+          }> = [];
+
+          for (const step of interaction.steps || []) {
+            const candidate = step as Record<string, unknown>;
+            if (
+              candidate.type === "function_call" &&
+              typeof candidate.name === "string" &&
+              typeof candidate.id === "string"
+            ) {
+              functionCalls.push({
+                id: candidate.id,
+                name: candidate.name,
+                arguments: (candidate.arguments as Record<string, unknown>) || {},
+              });
+            }
+          }
+
+          if (functionCalls.length === 0) {
+            break;
+          }
+
+          const functionResults: Array<{
+            type: "function_result";
+            name: string;
+            call_id: string;
+            result: string;
+          }> = [];
+
+          for (const call of functionCalls) {
+            const result = await executeToolCall(call.name, call.arguments, state);
+
+            functionResults.push({
+              type: "function_result",
+              name: call.name,
+              call_id: call.id,
+              result: JSON.stringify(result),
+            });
+          }
+
+          interaction = await client.interactions.create({
+            model: modelName,
+            input: functionResults,
+            tools: GEMINI_INTERACTION_TOOLS,
+            previous_interaction_id: interaction.id,
           });
         }
+
+        if (interaction.status === "failed") {
+          throw new Error(
+            `Gemini interaction failed: ${JSON.stringify(interaction.errors || "Unknown interaction error")}`
+          );
+        }
+
+        if (modelName !== primaryModel) {
+          cachedFallbackModel = { primary: primaryModel, resolved: modelName };
+        }
+
+        const replyText =
+          interaction.output_text ||
+          "I have processed your consultation inquiry. How else may I assist your advisory schedule?";
+
+        return {
+          success: true,
+          reply: replyText,
+          suggestedAction: state.capturedAction,
+          bookingProposal: state.capturedProposal,
+          confirmedBooking: state.capturedBooking,
+        };
+      } catch (innerError: unknown) {
+        const innerMsg =
+          innerError instanceof Error ? innerError.message : String(innerError);
+
+        // Only fall back to another Flash model when the model itself is missing/deprecated.
+        // Never retry on 429 quota/rate-limit errors so we don't burn API limits.
+        if (isModelNotFoundError(innerMsg) && i < candidateModels.length - 1) {
+          console.warn(
+            `[Gemini] Model "${modelName}" unavailable (${innerMsg}). Falling back to "${candidateModels[i + 1]}".`
+          );
+          continue;
+        }
+        throw innerError;
       }
-
-      if (functionCalls.length === 0) {
-        break;
-      }
-
-      const functionResults: Array<{
-        type: "function_result";
-        name: string;
-        call_id: string;
-        result: string;
-      }> = [];
-
-      for (const call of functionCalls) {
-        const result = await executeToolCall(call.name, call.arguments, state);
-
-        functionResults.push({
-          type: "function_result",
-          name: call.name,
-          call_id: call.id,
-          result: JSON.stringify(result),
-        });
-      }
-
-      interaction = await client.interactions.create({
-        model: modelName,
-        input: functionResults,
-        tools: GEMINI_INTERACTION_TOOLS,
-        previous_interaction_id: interaction.id,
-      });
     }
 
-    if (interaction.status === "failed") {
-      throw new Error(
-        `Gemini interaction failed: ${JSON.stringify(interaction.errors || "Unknown interaction error")}`
-      );
-    }
-
-    const replyText =
-      interaction.output_text ||
-      "I have processed your consultation inquiry. How else may I assist your advisory schedule?";
-
-    return {
-      success: true,
-      reply: replyText,
-      suggestedAction: state.capturedAction,
-      bookingProposal: state.capturedProposal,
-      confirmedBooking: state.capturedBooking,
-    };
+    throw new Error(`No available Gemini Flash model found.`);
   } catch (error: unknown) {
     const errorMsg = error instanceof Error ? error.message : String(error);
 
     // 404 / Model Not Found handling
-    if (
-      errorMsg.includes("404") ||
-      errorMsg.includes("NOT_FOUND") ||
-      errorMsg.includes("is not found") ||
-      errorMsg.includes("no longer available")
-    ) {
+    if (isModelNotFoundError(errorMsg)) {
       return {
         success: false,
         error: "MODEL_NOT_FOUND",
-        reply: `The Gemini model "${modelName}" is unavailable or deprecated. Please verify GEMINI_MODEL in your environment is set to a supported model such as gemini-3.8-flash.`,
+        reply: `The Gemini model "${lastTriedModel}" is unavailable or deprecated. Please verify GEMINI_MODEL in your environment is set to a supported Flash model.`,
       };
     }
 
