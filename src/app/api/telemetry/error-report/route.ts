@@ -38,7 +38,11 @@ export async function POST(request: NextRequest) {
     const validated = errorReportSchema.parse(body);
 
     const reportId = `rpt_${crypto.randomBytes(4).toString("hex")}`;
-    const adminEmail = getAdminEmail() || process.env.ADMIN_EMAIL || "hement.pandey2121@gmail.com";
+    const adminEmail =
+      process.env.ADMIN_NOTIFICATION_EMAIL ||
+      getAdminEmail() ||
+      process.env.ADMIN_EMAIL ||
+      process.env.GMAIL_USER;
     const serverTimestamp = new Date().toISOString();
 
     // Log diagnostic report to console
@@ -53,7 +57,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Failsafe automated email dispatch via Nodemailer and Gmail SMTP
-    if (isEmailConfigured()) {
+    if (isEmailConfigured() && adminEmail) {
       try {
         const emailSubject = `🚨 [Slotly Alert] ${validated.errorCode} on ${validated.path}`;
 
