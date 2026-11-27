@@ -2,9 +2,7 @@
 
 <img src="public/icon.svg" alt="Slotly Logo" width="64" height="64" />
 
-# Slotly
-
-### AI-Assisted Appointment Scheduling & Client Intake Platform
+# Slotly — AI-Powered Appointment Scheduling Platform
 
 > **"Your time, intentionally spent."**
 
